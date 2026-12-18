@@ -97,70 +97,137 @@ if (process.argv.includes('--mcp')) {
     return map[ext] || 'application/octet-stream';
   }
 
+  function createFileWebStream(filePath: string, start: number, end: number): ReadableStream<Uint8Array> {
+    const CHUNK_SIZE = 256 * 1024;
+    let handle: fs.promises.FileHandle | null = null;
+    let pos = start;
+    let closed = false;
+
+    const closeHandle = async () => {
+      if (closed) return;
+      closed = true;
+      const h = handle;
+      handle = null;
+      if (h) {
+        try { await h.close(); } catch { /* ignore */ }
+      }
+    };
+
+    return new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (closed) return;
+        try {
+          if (!handle) {
+            handle = await fs.promises.open(filePath, 'r');
+          }
+          const remaining = end - pos + 1;
+          if (remaining <= 0) {
+            await closeHandle();
+            try { controller.close(); } catch { /* ignore */ }
+            return;
+          }
+          const toRead = Math.min(CHUNK_SIZE, remaining);
+          const buf = Buffer.allocUnsafe(toRead);
+          const { bytesRead } = await handle.read(buf, 0, toRead, pos);
+          if (closed) return;
+          if (bytesRead <= 0) {
+            await closeHandle();
+            try { controller.close(); } catch { /* ignore */ }
+            return;
+          }
+          pos += bytesRead;
+          controller.enqueue(buf.subarray(0, bytesRead));
+          if (pos > end) {
+            await closeHandle();
+            try { controller.close(); } catch { /* ignore */ }
+          }
+        } catch (err) {
+          await closeHandle();
+          try { controller.error(err); } catch { /* ignore */ }
+        }
+      },
+      async cancel() {
+        await closeHandle();
+      },
+    });
+  }
+
   function registerMediaProtocol(): void {
+    const corsHeaders: Record<string, string> = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Headers': 'Range, Content-Type',
+      'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+    };
+
     protocol.handle('editroom-media', async (request) => {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: corsHeaders });
+      }
       try {
         const u = new URL(request.url);
-        const targetPath = decodeURIComponent(u.searchParams.get('path') || '');
+        let targetPath = u.searchParams.get('path') || '';
+        if (targetPath && !fs.existsSync(targetPath)) {
+          try {
+            const decoded = decodeURIComponent(targetPath);
+            if (fs.existsSync(decoded)) targetPath = decoded;
+          } catch {
+            // Keep original targetPath
+          }
+        }
         if (!targetPath || !fs.existsSync(targetPath)) {
-          return new Response('Not found', { status: 404 });
+          return new Response('Not found', { status: 404, headers: corsHeaders });
         }
         const stat = fs.statSync(targetPath);
         const total = stat.size;
         const mime = getMimeType(targetPath);
         const rangeHeader = request.headers.get('range');
+        const isHead = request.method === 'HEAD';
 
         if (rangeHeader) {
           const match = /bytes=(\d*)-(\d*)/.exec(rangeHeader);
-          const start = match && match[1] ? parseInt(match[1], 10) : 0;
-          const end = match && match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : Math.min(total - 1, start + 2 * 1024 * 1024 - 1);
-          if (start >= total || start > end) {
-            return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${total}` } });
+          let start = 0;
+          let end = total - 1;
+          if (match) {
+            if (!match[1] && match[2]) {
+              const suffix = parseInt(match[2], 10);
+              start = Math.max(0, total - suffix);
+              end = total - 1;
+            } else {
+              start = match[1] ? parseInt(match[1], 10) : 0;
+              end = match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : total - 1;
+            }
+          }
+          if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= total || start > end) {
+            return new Response(null, { status: 416, headers: { ...corsHeaders, 'Content-Range': `bytes */${total}` } });
           }
           const chunkSize = end - start + 1;
-          const nodeStream = fs.createReadStream(targetPath, { start, end });
-          const webStream = new ReadableStream({
-            start(controller) {
-              nodeStream.on('data', (chunk) => controller.enqueue(chunk));
-              nodeStream.on('end', () => controller.close());
-              nodeStream.on('error', (err) => controller.error(err));
-            },
-            cancel() {
-              nodeStream.destroy();
-            },
-          });
-          return new Response(webStream, {
-            status: 206,
-            headers: {
-              'Content-Type': mime,
-              'Content-Length': String(chunkSize),
-              'Content-Range': `bytes ${start}-${end}/${total}`,
-              'Accept-Ranges': 'bytes',
-            },
-          });
+          const headers = {
+            ...corsHeaders,
+            'Content-Type': mime,
+            'Content-Length': String(chunkSize),
+            'Content-Range': `bytes ${start}-${end}/${total}`,
+            'Accept-Ranges': 'bytes',
+          };
+          if (isHead) {
+            return new Response(null, { status: 206, headers });
+          }
+          return new Response(createFileWebStream(targetPath, start, end), { status: 206, headers });
         }
 
-        const nodeStream = fs.createReadStream(targetPath);
-        const webStream = new ReadableStream({
-          start(controller) {
-            nodeStream.on('data', (chunk) => controller.enqueue(chunk));
-            nodeStream.on('end', () => controller.close());
-            nodeStream.on('error', (err) => controller.error(err));
-          },
-          cancel() {
-            nodeStream.destroy();
-          },
-        });
-        return new Response(webStream, {
-          status: 200,
-          headers: {
-            'Content-Type': mime,
-            'Content-Length': String(total),
-            'Accept-Ranges': 'bytes',
-          },
-        });
+        const headers = {
+          ...corsHeaders,
+          'Content-Type': mime,
+          'Content-Length': String(total),
+          'Accept-Ranges': 'bytes',
+        };
+        if (isHead) {
+          return new Response(null, { status: 200, headers });
+        }
+        return new Response(createFileWebStream(targetPath, 0, Math.max(0, total - 1)), { status: 200, headers });
       } catch (err: any) {
-        return new Response(err?.message || 'Error', { status: 500 });
+        return new Response(err?.message || 'Error', { status: 500, headers: corsHeaders });
       }
     });
   }
@@ -191,7 +258,7 @@ if (process.argv.includes('--mcp')) {
   async function importMediaPaths(rawPaths: string[]): Promise<MediaAsset[]> {
     const settings = loadSettings();
     const ff = resolveFFmpeg(settings.ffmpegPath, settings.ffprobePath);
-    const cacheDir = path.join(app.getPath('userData'), 'cache');
+    const cacheDir = path.join(app.getPath('userData'), 'media-cache');
     const files = expandInputPaths(rawPaths);
     const imported: MediaAsset[] = [];
 

@@ -76,13 +76,15 @@ export const PreviewView: React.FC = () => {
         state.setPlayhead(nextT);
       }
 
-      compositorSingleton.renderFrame(
-        proj,
-        nextT,
-        state.playing,
-        state.playbackRate,
-        overlayCanvasRef.current
-      );
+      if (!compositorSingleton.isSnapshotting()) {
+        compositorSingleton.renderFrame(
+          proj,
+          nextT,
+          state.playing,
+          state.playbackRate,
+          overlayCanvasRef.current
+        );
+      }
 
       if (state.playing) {
         const m = compositorSingleton.sampleMeters();
@@ -100,6 +102,10 @@ export const PreviewView: React.FC = () => {
 
   const totalDur = projectDuration(project);
   const frameStep = 1 / (project.fps || 30);
+  const maxCanvasDim = 1920;
+  const canvasScale = Math.min(1, maxCanvasDim / Math.max(1, project.width, project.height));
+  const canvasW = Math.max(2, Math.round(project.width * canvasScale));
+  const canvasH = Math.max(2, Math.round(project.height * canvasScale));
 
   const commitTimecode = () => {
     setEditingTc(false);
@@ -145,14 +151,14 @@ export const PreviewView: React.FC = () => {
         >
           <canvas
             ref={glCanvasRef}
-            width={Math.min(1280, project.width)}
-            height={Math.min(1280, Math.round((Math.min(1280, project.width) * project.height) / project.width))}
+            width={canvasW}
+            height={canvasH}
             style={{ width: '100%', height: '100%', display: 'block' }}
           />
           <canvas
             ref={overlayCanvasRef}
-            width={Math.min(1280, project.width)}
-            height={Math.min(1280, Math.round((Math.min(1280, project.width) * project.height) / project.width))}
+            width={canvasW}
+            height={canvasH}
             style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}
           />
         </div>
@@ -336,21 +342,29 @@ export async function renderFrameSnapshotDataUrl(time?: number): Promise<string 
   const state = useEditorStore.getState();
   const project = state.activeProject();
   const t = time ?? state.playhead;
-  const w = Math.min(640, project.width);
-  const h = Math.round((w * project.height) / Math.max(1, project.width));
+  const maxSnap = 960;
+  const snapScale = Math.min(1, maxSnap / Math.max(1, project.width, project.height));
+  const w = Math.max(2, Math.round(project.width * snapScale));
+  const h = Math.max(2, Math.round(project.height * snapScale));
 
   const domCanvases = document.querySelectorAll('canvas');
   const mainGl = domCanvases[0] as HTMLCanvasElement | undefined;
   const mainOv = domCanvases[1] as HTMLCanvasElement | undefined;
   if (mainGl) {
-    compositorSingleton.renderFrame(project, t, false, 1, mainOv ?? null);
-    const out = document.createElement('canvas');
-    out.width = w;
-    out.height = h;
-    const ctx = out.getContext('2d')!;
-    ctx.drawImage(mainGl, 0, 0, w, h);
-    if (mainOv) ctx.drawImage(mainOv, 0, 0, w, h);
-    return out.toDataURL('image/png');
+    compositorSingleton.setSnapshotting(true);
+    try {
+      await compositorSingleton.prepareFrameForSnapshot(project, t);
+      compositorSingleton.renderFrame(project, t, false, 1, mainOv ?? null);
+      const out = document.createElement('canvas');
+      out.width = w;
+      out.height = h;
+      const ctx = out.getContext('2d')!;
+      ctx.drawImage(mainGl, 0, 0, w, h);
+      if (mainOv) ctx.drawImage(mainOv, 0, 0, w, h);
+      return out.toDataURL('image/png');
+    } finally {
+      compositorSingleton.setSnapshotting(false);
+    }
   }
   return null;
 }

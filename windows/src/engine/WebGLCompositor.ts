@@ -70,6 +70,17 @@ export class WebGLCompositor {
   private audioSources = new Map<string, { source: MediaElementAudioSourceNode; gain: GainNode }>();
   private meterBufL = new Float32Array(256);
   private meterBufR = new Float32Array(256);
+  private snapshotting = false;
+  private hasRenderedFrame = false;
+  private holdStartMs: number | null = null;
+
+  isSnapshotting(): boolean {
+    return this.snapshotting;
+  }
+
+  setSnapshotting(active: boolean): void {
+    this.snapshotting = active;
+  }
 
   init(canvas: HTMLCanvasElement): void {
     const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, premultipliedAlpha: false });
@@ -183,6 +194,9 @@ export class WebGLCompositor {
         img.onload = () => {
           slot.ready = true;
         };
+        img.onerror = () => {
+          console.error('[Editroom] image load error:', url);
+        };
         img.src = url;
         this.slots.set(a.id, slot);
       } else {
@@ -190,16 +204,120 @@ export class WebGLCompositor {
         el.preload = 'auto';
         el.crossOrigin = 'anonymous';
         if (el instanceof HTMLVideoElement) {
-          el.muted = true; // Video clip audio plays via linked audio clip!
+          el.muted = true; // Unmuted automatically when linked audio clip plays
           el.playsInline = true;
         }
         const slot: MediaSlot = { assetId: a.id, kind: a.kind, el, ready: false, tex: null };
-        el.onloadeddata = () => {
+        const markReady = () => {
           slot.ready = true;
         };
+        el.addEventListener('loadeddata', markReady);
+        el.addEventListener('canplay', markReady);
+        el.addEventListener('error', () => {
+          console.error('[Editroom] media load error:', url, el.error?.message || el.error?.code);
+        });
         el.src = url;
         this.slots.set(a.id, slot);
       }
+    }
+  }
+
+  async prepareFrameForSnapshot(project: Project, playhead: number, timeoutMs = 5000): Promise<void> {
+    this.syncMediaAssets(project.assets);
+    const waits: Promise<void>[] = [];
+
+    for (const track of project.videoTracks) {
+      if (track.hidden) continue;
+      const clip = project.clips.find(
+        (c) => c.trackID === track.id && c.kind !== 'text' && c.kind !== 'audio' && playhead >= c.start && playhead < c.start + c.duration
+      );
+      if (!clip || clip.kind === 'solid' || !clip.assetID) continue;
+      const slot = this.slots.get(clip.assetID);
+      if (!slot) continue;
+
+      if (slot.el instanceof HTMLImageElement) {
+        if (!slot.ready && !slot.el.complete) {
+          waits.push(
+            new Promise((resolve) => {
+              const img = slot.el as HTMLImageElement;
+              const timer = window.setTimeout(done, timeoutMs);
+              function done() {
+                window.clearTimeout(timer);
+                img.removeEventListener('load', done);
+                img.removeEventListener('error', done);
+                resolve();
+              }
+              img.addEventListener('load', done);
+              img.addEventListener('error', done);
+            })
+          );
+        }
+        continue;
+      }
+
+      if (slot.el instanceof HTMLVideoElement) {
+        const video = slot.el;
+        if (!video.paused) video.pause();
+        const targetSrcTime = clipSourceTime(clip, playhead);
+        waits.push(
+          new Promise((resolve) => {
+            const timer = window.setTimeout(finish, timeoutMs);
+            function finish() {
+              window.clearTimeout(timer);
+              video.removeEventListener('loadedmetadata', onMeta);
+              video.removeEventListener('loadeddata', onMeta);
+              video.removeEventListener('canplay', onMeta);
+              video.removeEventListener('loadeddata', onFrameReady);
+              video.removeEventListener('canplay', onFrameReady);
+              video.removeEventListener('seeked', onSeeked);
+              video.removeEventListener('error', finish);
+              resolve();
+            }
+            function onFrameReady() {
+              if (video.readyState >= 2 && video.videoWidth > 0) {
+                finish();
+              }
+            }
+            function onSeeked() {
+              if (video.readyState >= 2 && video.videoWidth > 0) {
+                finish();
+              } else {
+                video.addEventListener('loadeddata', onFrameReady);
+                video.addEventListener('canplay', onFrameReady);
+              }
+            }
+            function seekToTarget() {
+              if (Math.abs(video.currentTime - targetSrcTime) <= 0.035 && !video.seeking) {
+                onSeeked();
+                return;
+              }
+              video.addEventListener('seeked', onSeeked);
+              video.currentTime = targetSrcTime;
+            }
+            function onMeta() {
+              if (video.readyState >= 1) {
+                video.removeEventListener('loadedmetadata', onMeta);
+                video.removeEventListener('loadeddata', onMeta);
+                video.removeEventListener('canplay', onMeta);
+                seekToTarget();
+              }
+            }
+
+            video.addEventListener('error', finish);
+            if (video.readyState >= 1) {
+              seekToTarget();
+            } else {
+              video.addEventListener('loadedmetadata', onMeta);
+              video.addEventListener('loadeddata', onMeta);
+              video.addEventListener('canplay', onMeta);
+            }
+          })
+        );
+      }
+    }
+
+    if (waits.length > 0) {
+      await Promise.all(waits);
     }
   }
 
@@ -243,98 +361,161 @@ export class WebGLCompositor {
     if (!gl || !this.program || !this.vao) return;
 
     this.syncMediaAssets(project.assets);
-    gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
-    gl.clearColor(0, 0, 0, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.useProgram(this.program);
-    gl.bindVertexArray(this.vao);
 
+    const activeClips: Clip[] = [];
     const activeVideoClipAssets = new Set<string>();
     const activeAudioClipAssets = new Set<string>();
+    let hasUnreadyActiveVideo = false;
 
-    // Render video tracks bottom-to-top
+    // Collect & sync active video clips bottom-to-top before clearing the backbuffer
     for (const track of project.videoTracks) {
       if (track.hidden) continue;
       const clip = project.clips.find(
         (c) => c.trackID === track.id && c.kind !== 'text' && c.kind !== 'audio' && playhead >= c.start && playhead < c.start + c.duration
       );
       if (!clip) continue;
+      activeClips.push(clip);
 
       if (clip.kind !== 'solid' && clip.assetID) {
-        activeVideoClipAssets.add(clip.assetID);
         const slot = this.slots.get(clip.assetID);
-        if (slot && slot.el instanceof HTMLVideoElement) {
-          const targetSrcTime = clipSourceTime(clip, playhead);
-          if (playing && !clip.freeze && !clip.reversed) {
-            const rate = Math.max(0.1, Math.min(8, clip.speed * Math.abs(playbackRate)));
-            if (Math.abs(slot.el.playbackRate - rate) > 0.05) slot.el.playbackRate = rate;
-            if (Math.abs(slot.el.currentTime - targetSrcTime) > 0.25) slot.el.currentTime = targetSrcTime;
-            if (slot.el.paused) void slot.el.play().catch(() => undefined);
-          } else {
-            if (!slot.el.paused) slot.el.pause();
-            if (Math.abs(slot.el.currentTime - targetSrcTime) > 0.035) slot.el.currentTime = targetSrcTime;
-          }
-        }
-      }
-
-      this.drawVisualClip(gl, project, clip, playhead);
-    }
-
-    // Pause inactive videos
-    for (const slot of this.slots.values()) {
-      if (slot.kind === 'video' && slot.el instanceof HTMLVideoElement && !activeVideoClipAssets.has(slot.assetId)) {
-        if (!slot.el.paused) slot.el.pause();
-      }
-    }
-
-    // Audio playback sync
-    const anySolo = project.audioTracks.some((t) => t.solo);
-    const trackMap = new Map(project.audioTracks.map((t) => [t.id, t]));
-    for (const clip of project.clips) {
-      if (clip.kind !== 'audio' || !clip.assetID) continue;
-      const tr = trackMap.get(clip.trackID);
-      if (!tr || tr.muted || (anySolo && !tr.solo)) continue;
-      if (playhead >= clip.start && playhead < clip.start + clip.duration) {
-        activeAudioClipAssets.add(clip.assetID);
-        const slot = this.slots.get(clip.assetID);
-        if (slot && slot.el instanceof HTMLMediaElement) {
-          const targetSrc = clipSourceTime(clip, playhead);
-          const linearGain = Math.min(1.5, dbToLinear(clip.gainDB + tr.gainDB) * clipFadeGain(clip, playhead));
-          slot.el.volume = Math.min(1, Math.max(0, linearGain));
-          if (playing && !clip.reversed) {
-            this.ensureAudioGraph();
-            if (this.audioCtx?.state === 'suspended') void this.audioCtx.resume();
-            if (this.audioCtx && !this.audioSources.has(clip.assetID)) {
-              try {
-                const srcNode = this.audioCtx.createMediaElementSource(slot.el);
-                const gainNode = this.audioCtx.createGain();
-                srcNode.connect(gainNode);
-                gainNode.connect(this.audioCtx.destination);
-                if (this.analyserL && this.analyserR) {
-                  const sp = this.audioCtx.createChannelSplitter(2);
-                  gainNode.connect(sp);
-                  sp.connect(this.analyserL, 0);
-                  sp.connect(this.analyserR, 1);
-                }
-                this.audioSources.set(clip.assetID, { source: srcNode, gain: gainNode });
-              } catch {
-                // ignore if already connected
-              }
+        if (!this.snapshotting) {
+          activeVideoClipAssets.add(clip.assetID);
+          if (slot && slot.el instanceof HTMLVideoElement) {
+            const targetSrcTime = clipSourceTime(clip, playhead);
+            if (playing && !clip.freeze && !clip.reversed) {
+              const rate = Math.max(0.1, Math.min(8, clip.speed * Math.abs(playbackRate)));
+              if (Math.abs(slot.el.playbackRate - rate) > 0.05) slot.el.playbackRate = rate;
+              if (Math.abs(slot.el.currentTime - targetSrcTime) > 0.25) slot.el.currentTime = targetSrcTime;
+              if (slot.el.paused) void slot.el.play().catch(() => undefined);
+            } else {
+              if (!slot.el.paused) slot.el.pause();
+              if (Math.abs(slot.el.currentTime - targetSrcTime) > 0.035) slot.el.currentTime = targetSrcTime;
             }
-            const rate = Math.max(0.25, Math.min(4, clip.speed * Math.abs(playbackRate)));
-            if (Math.abs(slot.el.playbackRate - rate) > 0.05) slot.el.playbackRate = rate;
-            if (Math.abs(slot.el.currentTime - targetSrc) > 0.25) slot.el.currentTime = targetSrc;
-            if (slot.el.paused) void slot.el.play().catch(() => undefined);
-          } else if (!slot.el.paused) {
-            slot.el.pause();
           }
+        }
+        if (slot && slot.el instanceof HTMLVideoElement && slot.el.readyState < 2 && !slot.el.error) {
+          hasUnreadyActiveVideo = true;
         }
       }
     }
 
-    for (const slot of this.slots.values()) {
-      if (slot.kind === 'audio' && slot.el instanceof HTMLMediaElement && !activeAudioClipAssets.has(slot.assetId)) {
-        if (!slot.el.paused) slot.el.pause();
+    const nowMs = performance.now();
+    let shouldHoldLastFrame = false;
+    if (playing && !this.snapshotting && this.hasRenderedFrame && hasUnreadyActiveVideo) {
+      if (this.holdStartMs === null) this.holdStartMs = nowMs;
+      if (nowMs - this.holdStartMs < 250) {
+        shouldHoldLastFrame = true;
+      } else {
+        this.holdStartMs = null;
+      }
+    } else {
+      this.holdStartMs = null;
+    }
+
+    if (!shouldHoldLastFrame) {
+      gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.useProgram(this.program);
+      gl.bindVertexArray(this.vao);
+
+      for (const clip of activeClips) {
+        this.drawVisualClip(gl, project, clip, playhead);
+      }
+      this.hasRenderedFrame = true;
+    }
+
+    if (!this.snapshotting) {
+      // Pause inactive videos
+      for (const slot of this.slots.values()) {
+        if (slot.kind === 'video' && slot.el instanceof HTMLVideoElement && !activeVideoClipAssets.has(slot.assetId)) {
+          if (!slot.el.paused) slot.el.pause();
+        }
+      }
+
+      // Audio playback sync
+      const anySolo = project.audioTracks.some((t) => t.solo);
+      const trackMap = new Map(project.audioTracks.map((t) => [t.id, t]));
+      for (const clip of project.clips) {
+        if (clip.kind !== 'audio' || !clip.assetID) continue;
+        const tr = trackMap.get(clip.trackID);
+        if (!tr || tr.muted || (anySolo && !tr.solo)) continue;
+        if (playhead >= clip.start && playhead < clip.start + clip.duration) {
+          activeAudioClipAssets.add(clip.assetID);
+          const slot = this.slots.get(clip.assetID);
+          if (slot && slot.el instanceof HTMLMediaElement) {
+            const targetSrc = clipSourceTime(clip, playhead);
+            const linearGain = Math.min(1.5, dbToLinear(clip.gainDB + tr.gainDB) * clipFadeGain(clip, playhead));
+            slot.el.volume = Math.min(1, Math.max(0, linearGain));
+            if (playing && !clip.reversed) {
+              this.ensureAudioGraph();
+              if (this.audioCtx?.state === 'suspended') void this.audioCtx.resume();
+              if (this.audioCtx && !this.audioSources.has(clip.assetID)) {
+                try {
+                  const srcNode = this.audioCtx.createMediaElementSource(slot.el);
+                  const gainNode = this.audioCtx.createGain();
+                  srcNode.connect(gainNode);
+                  gainNode.connect(this.audioCtx.destination);
+                  if (this.analyserL && this.analyserR) {
+                    const sp = this.audioCtx.createChannelSplitter(2);
+                    gainNode.connect(sp);
+                    sp.connect(this.analyserL, 0);
+                    sp.connect(this.analyserR, 1);
+                  }
+                  this.audioSources.set(clip.assetID, { source: srcNode, gain: gainNode });
+                } catch {
+                  // ignore if already connected
+                }
+              }
+              const rate = Math.max(0.25, Math.min(4, clip.speed * Math.abs(playbackRate)));
+              slot.el.muted = false;
+              if (Math.abs(slot.el.playbackRate - rate) > 0.05) slot.el.playbackRate = rate;
+              if (Math.abs(slot.el.currentTime - targetSrc) > 0.25) slot.el.currentTime = targetSrc;
+              if (slot.el.paused) void slot.el.play().catch(() => undefined);
+            } else {
+              if (slot.el instanceof HTMLVideoElement) slot.el.muted = true;
+              if (!slot.el.paused) slot.el.pause();
+            }
+          }
+        }
+      }
+
+      for (const slot of this.slots.values()) {
+        if (slot.el instanceof HTMLMediaElement && !activeAudioClipAssets.has(slot.assetId)) {
+          if (slot.el instanceof HTMLVideoElement) slot.el.muted = true;
+          if (slot.kind === 'audio' && !slot.el.paused) slot.el.pause();
+        }
+      }
+
+      // Pre-seek upcoming video clips during continuous playback so cuts switch without black flashes
+      if (playing) {
+        const preSeeked = new Set<string>();
+        const hiddenTracks = new Set(project.videoTracks.filter((t) => t.hidden).map((t) => t.id));
+        const upcoming = project.clips
+          .filter(
+            (c) =>
+              c.kind === 'video' &&
+              !!c.assetID &&
+              !hiddenTracks.has(c.trackID) &&
+              c.start > playhead &&
+              c.start <= playhead + 1.2
+          )
+          .sort((a, b) => a.start - b.start);
+        for (const clip of upcoming) {
+          const assetId = clip.assetID!;
+          if (preSeeked.has(assetId) || activeVideoClipAssets.has(assetId) || activeAudioClipAssets.has(assetId)) {
+            continue;
+          }
+          preSeeked.add(assetId);
+          const slot = this.slots.get(assetId);
+          if (slot && slot.el instanceof HTMLVideoElement && slot.el.readyState >= 1 && !slot.el.seeking) {
+            if (!slot.el.paused) slot.el.pause();
+            const preSeekTime = clipSourceTime(clip, clip.start);
+            if (Math.abs(slot.el.currentTime - preSeekTime) > 0.05) {
+              slot.el.currentTime = preSeekTime;
+            }
+          }
+        }
       }
     }
 
@@ -366,11 +547,15 @@ export class WebGLCompositor {
       gl.uniform4f(uSolidColor, clip.color.r, clip.color.g, clip.color.b, clip.color.a);
     } else {
       const slot = clip.assetID ? this.slots.get(clip.assetID) : undefined;
-      if (!slot || !slot.ready) return;
+      if (!slot) return;
+      if (slot.el instanceof HTMLVideoElement) {
+        if (slot.el.readyState < 2) return;
+      } else if (!slot.ready) {
+        return;
+      }
       let mediaW = project.width;
       let mediaH = project.height;
       if (slot.el instanceof HTMLVideoElement) {
-        if (slot.el.readyState < 2) return;
         mediaW = slot.el.videoWidth || project.width;
         mediaH = slot.el.videoHeight || project.height;
       } else if (slot.el instanceof HTMLImageElement) {

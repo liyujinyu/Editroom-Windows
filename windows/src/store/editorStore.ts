@@ -781,11 +781,11 @@ export async function handleMcpCommandFromMain(
       return { ok: true };
     }
     case 'set_audio': {
-      store.setAudio(args.clip_id, {
-        gainDB: typeof args.gain_db === 'number' ? args.gain_db : undefined,
-        fadeIn: typeof args.fade_in === 'number' ? args.fade_in : undefined,
-        fadeOut: typeof args.fade_out === 'number' ? args.fade_out : undefined,
-      });
+      const audioPatch: { gainDB?: number; fadeIn?: number; fadeOut?: number } = {};
+      if (typeof args.gain_db === 'number') audioPatch.gainDB = args.gain_db;
+      if (typeof args.fade_in === 'number') audioPatch.fadeIn = args.fade_in;
+      if (typeof args.fade_out === 'number') audioPatch.fadeOut = args.fade_out;
+      store.setAudio(args.clip_id, audioPatch);
       return { ok: true };
     }
     case 'set_transition': {

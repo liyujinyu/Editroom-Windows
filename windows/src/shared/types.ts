@@ -159,6 +159,7 @@ export interface MediaAsset {
   fps: number;
   hasAudio: boolean;
   codec?: string;
+  audioCodec?: string;
   thumbnailDataUrl?: string;
   waveform?: number[];
   beats?: BeatAnalysis;

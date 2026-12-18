@@ -6,7 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { analyzeFileBeats } from '../electron/audioAnalysis';
 import { probeMedia, startExportProject } from '../electron/ffmpeg';
-import { addClipFromAsset, addTitleClip, setClipsGrade, setClipTransition } from '../src/shared/timelineOps';
+import { addClipFromAsset, addSolidClip, addTitleClip, setClipsGrade, setClipTransition } from '../src/shared/timelineOps';
 import { createDefaultColorGrade, createDefaultProject } from '../src/shared/types';
 
 const execFileAsync = promisify(execFile);
@@ -97,4 +97,66 @@ describe('FFmpeg Audio Analysis & Multi-track Export', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }, 45000);
+
+  it('exports contiguous clips across 60fps IEEE-754 boundary (13.55s) with zero black flashes and 48kHz audio', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'er-seam-test-'));
+    try {
+      const clip50 = path.join(tmpDir, 'mid50.mp4');
+      const outMp4 = path.join(tmpDir, 'seam.mp4');
+
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-f', 'lavfi', '-i', 'testsrc=size=320x180:rate=50:duration=2',
+        '-f', 'lavfi', '-i', 'sine=frequency=520:sample_rate=48000:duration=2',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', clip50,
+      ]);
+
+      const asset50 = await probeMedia(clip50);
+      let proj = createDefaultProject('SeamTest');
+      proj.width = 320;
+      proj.height = 180;
+      proj.fps = 60;
+      proj.assets = [asset50];
+
+      proj = addSolidClip(proj, { r: 0.2, g: 0.4, b: 0.67, a: 1 }, { start: 0, duration: 13.55 }).project;
+      proj = addClipFromAsset(proj, asset50, { start: 13.55, sourceStart: 0.25, duration: 1.0 }).project;
+      proj = addSolidClip(proj, { r: 0.67, g: 0.33, b: 0.2, a: 1 }, { start: 14.55, duration: 1.0 }).project;
+
+      const runner = startExportProject(
+        proj,
+        {
+          outputPath: outMp4,
+          width: 320,
+          height: 180,
+          fps: 60,
+          useInOut: false,
+          quality: 'draft',
+          encoder: 'libx264',
+          loudnessTarget: -14,
+        },
+        () => undefined
+      );
+
+      const res = await runner.promise;
+      expect(fs.existsSync(res.outputPath)).toBe(true);
+
+      const { stderr: bdErr } = await execFileAsync('ffmpeg', [
+        '-i', outMp4,
+        '-vf', 'blackdetect=d=0.01:pix_th=0.10',
+        '-f', 'null', '-',
+      ]);
+      expect(bdErr).not.toContain('black_start:');
+
+      const { stdout: srOut } = await execFileAsync('ffprobe', [
+        '-v', 'error',
+        '-select_streams', 'a:0',
+        '-show_entries', 'stream=sample_rate',
+        '-of', 'default=noprint_wrappers=1:nokey=1',
+        outMp4,
+      ]);
+      expect(srOut.trim()).toBe('48000');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60000);
 });
