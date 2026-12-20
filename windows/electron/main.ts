@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { AppSettings, ExportOptions, MediaAsset, Project } from '../src/shared/types';
 import { analyzeFileBeats } from './audioAnalysis';
 import {
@@ -31,6 +32,7 @@ if (process.argv.includes('--mcp')) {
         supportFetchAPI: true,
         stream: true,
         bypassCSP: true,
+        corsEnabled: true,
       },
     },
   ]);
@@ -98,12 +100,22 @@ if (process.argv.includes('--mcp')) {
   }
 
   function registerMediaProtocol(): void {
+    const corsHeaders: Record<string, string> = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Headers': 'Range, Content-Type',
+      'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
+    };
+
     protocol.handle('editroom-media', async (request) => {
       try {
+        if (request.method === 'OPTIONS') {
+          return new Response(null, { status: 204, headers: corsHeaders });
+        }
         const u = new URL(request.url);
         const targetPath = decodeURIComponent(u.searchParams.get('path') || '');
         if (!targetPath || !fs.existsSync(targetPath)) {
-          return new Response('Not found', { status: 404 });
+          return new Response('Not found', { status: 404, headers: corsHeaders });
         }
         const stat = fs.statSync(targetPath);
         const total = stat.size;
@@ -113,25 +125,20 @@ if (process.argv.includes('--mcp')) {
         if (rangeHeader) {
           const match = /bytes=(\d*)-(\d*)/.exec(rangeHeader);
           const start = match && match[1] ? parseInt(match[1], 10) : 0;
-          const end = match && match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : Math.min(total - 1, start + 2 * 1024 * 1024 - 1);
+          const end = match && match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : total - 1;
           if (start >= total || start > end) {
-            return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${total}` } });
+            return new Response(null, {
+              status: 416,
+              headers: { ...corsHeaders, 'Content-Range': `bytes */${total}` },
+            });
           }
           const chunkSize = end - start + 1;
           const nodeStream = fs.createReadStream(targetPath, { start, end });
-          const webStream = new ReadableStream({
-            start(controller) {
-              nodeStream.on('data', (chunk) => controller.enqueue(chunk));
-              nodeStream.on('end', () => controller.close());
-              nodeStream.on('error', (err) => controller.error(err));
-            },
-            cancel() {
-              nodeStream.destroy();
-            },
-          });
+          const webStream = Readable.toWeb(nodeStream) as ReadableStream;
           return new Response(webStream, {
             status: 206,
             headers: {
+              ...corsHeaders,
               'Content-Type': mime,
               'Content-Length': String(chunkSize),
               'Content-Range': `bytes ${start}-${end}/${total}`,
@@ -141,26 +148,18 @@ if (process.argv.includes('--mcp')) {
         }
 
         const nodeStream = fs.createReadStream(targetPath);
-        const webStream = new ReadableStream({
-          start(controller) {
-            nodeStream.on('data', (chunk) => controller.enqueue(chunk));
-            nodeStream.on('end', () => controller.close());
-            nodeStream.on('error', (err) => controller.error(err));
-          },
-          cancel() {
-            nodeStream.destroy();
-          },
-        });
+        const webStream = Readable.toWeb(nodeStream) as ReadableStream;
         return new Response(webStream, {
           status: 200,
           headers: {
+            ...corsHeaders,
             'Content-Type': mime,
             'Content-Length': String(total),
             'Accept-Ranges': 'bytes',
           },
         });
       } catch (err: any) {
-        return new Response(err?.message || 'Error', { status: 500 });
+        return new Response(err?.message || 'Error', { status: 500, headers: corsHeaders });
       }
     });
   }

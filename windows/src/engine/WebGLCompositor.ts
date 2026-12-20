@@ -300,6 +300,7 @@ export class WebGLCompositor {
         if (slot && slot.el instanceof HTMLMediaElement) {
           const targetSrc = clipSourceTime(clip, playhead);
           const linearGain = Math.min(1.5, dbToLinear(clip.gainDB + tr.gainDB) * clipFadeGain(clip, playhead));
+          slot.el.muted = false;
           slot.el.volume = Math.min(1, Math.max(0, linearGain));
           if (playing && !clip.reversed) {
             this.ensureAudioGraph();
@@ -335,6 +336,9 @@ export class WebGLCompositor {
     for (const slot of this.slots.values()) {
       if (slot.kind === 'audio' && slot.el instanceof HTMLMediaElement && !activeAudioClipAssets.has(slot.assetId)) {
         if (!slot.el.paused) slot.el.pause();
+      } else if (slot.kind === 'video' && slot.el instanceof HTMLVideoElement && !activeAudioClipAssets.has(slot.assetId)) {
+        // Keep video element muted when no linked unmuted audio clip is active
+        slot.el.muted = true;
       }
     }
 
