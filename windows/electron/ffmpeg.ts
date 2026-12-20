@@ -114,18 +114,24 @@ export async function ensurePlayableProxy(
   if (asset.kind !== 'video') return undefined;
   const ext = path.extname(asset.path).toLowerCase();
   const codec = (asset.codec ?? '').toLowerCase();
-  const browserFriendlyCodec = codec === 'h264' || codec === 'vp8' || codec === 'vp9' || codec === 'av1';
-  if (NATIVE_VIDEO_EXTS.has(ext) && browserFriendlyCodec) {
+  // Electron's open-source Chromium omits proprietary H.264/AAC decoders.
+  // Only WebM (VP8/VP9/AV1) plays natively without a proxy.
+  const openSourcePlayable = ext === '.webm' && (codec === 'vp8' || codec === 'vp9' || codec === 'av1');
+  if (openSourcePlayable) {
     return undefined;
   }
 
   fs.mkdirSync(cacheDir, { recursive: true });
-  const outPath = path.join(cacheDir, `${asset.id}.mp4`);
+  const outPath = path.join(cacheDir, `${asset.id}.webm`);
   if (fs.existsSync(outPath)) return outPath;
 
-  const args = browserFriendlyCodec
-    ? ['-y', '-i', asset.path, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', outPath]
-    : ['-y', '-i', asset.path, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', outPath];
+  const args = [
+    '-y', '-i', asset.path,
+    '-vf', 'scale=min(1280\\,iw):-2',
+    '-c:v', 'libvpx', '-deadline', 'realtime', '-cpu-used', '8', '-b:v', '2M', '-g', '30',
+    '-c:a', 'libopus', '-b:a', '128k',
+    outPath,
+  ];
 
   await execFileAsync(paths.ffmpeg, args, { maxBuffer: 1024 * 1024 * 16 });
   return outPath;
