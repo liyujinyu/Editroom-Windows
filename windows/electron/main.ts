@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { AppSettings, ExportOptions, MediaAsset, Project } from '../src/shared/types';
 import { analyzeFileBeats } from './audioAnalysis';
 import {
@@ -124,7 +125,7 @@ if (process.argv.includes('--mcp')) {
         if (rangeHeader) {
           const match = /bytes=(\d*)-(\d*)/.exec(rangeHeader);
           const start = match && match[1] ? parseInt(match[1], 10) : 0;
-          const end = match && match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : Math.min(total - 1, start + 2 * 1024 * 1024 - 1);
+          const end = match && match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : total - 1;
           if (start >= total || start > end) {
             return new Response(null, {
               status: 416,
@@ -133,16 +134,7 @@ if (process.argv.includes('--mcp')) {
           }
           const chunkSize = end - start + 1;
           const nodeStream = fs.createReadStream(targetPath, { start, end });
-          const webStream = new ReadableStream({
-            start(controller) {
-              nodeStream.on('data', (chunk) => controller.enqueue(chunk));
-              nodeStream.on('end', () => controller.close());
-              nodeStream.on('error', (err) => controller.error(err));
-            },
-            cancel() {
-              nodeStream.destroy();
-            },
-          });
+          const webStream = Readable.toWeb(nodeStream) as ReadableStream;
           return new Response(webStream, {
             status: 206,
             headers: {
@@ -156,16 +148,7 @@ if (process.argv.includes('--mcp')) {
         }
 
         const nodeStream = fs.createReadStream(targetPath);
-        const webStream = new ReadableStream({
-          start(controller) {
-            nodeStream.on('data', (chunk) => controller.enqueue(chunk));
-            nodeStream.on('end', () => controller.close());
-            nodeStream.on('error', (err) => controller.error(err));
-          },
-          cancel() {
-            nodeStream.destroy();
-          },
-        });
+        const webStream = Readable.toWeb(nodeStream) as ReadableStream;
         return new Response(webStream, {
           status: 200,
           headers: {
